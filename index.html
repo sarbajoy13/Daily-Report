@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ONC Report Builder</title>
+  <link rel="stylesheet" href="onc-report-builder.css">
+</head>
+<body>
+<div id="onc-report-app">
+
+  <div class="app-shell">
+    <div class="topbar">
+      <div>
+        <h1>ONC Report Builder</h1>
+        <div id="subjectLine" class="subtle">Subject : ONC Status Report for Today</div>
+      </div>
+      <div class="button-row">
+        <button id="copyBtn">Copy final sheet</button>
+        <button id="clearBtn">Clear</button>
+      </div>
+    </div>
+
+    <div class="layout">
+      <section class="panel">
+        <div class="field">
+          <label for="messyInput">Data box</label>
+          <textarea id="messyInput" placeholder="Paste here"></textarea>
+        </div>
+
+        <div class="field">
+          <label for="reportDate">Report date/time</label>
+          <input id="reportDate" type="text" placeholder="Auto detected or type manually">
+        </div>
+
+        <div id="pasteBox" class="paste-box">
+          Copy the  image, then paste it anywhere on this page with Ctrl+V.
+        </div>
+
+        <div class="field">
+          <label for="dashboardLink">ON-Road Dashboard link</label>
+          <div class="link-row">
+            <input id="dashboardLink" type="text" value="http://orion-esdv-vip.njrar.us.ups.com:5601/app/dashboards#/view/885c0210-9ff1-11ee-8e7e-f9e307821ca2/c7cc0700-c61b-4394-8e7d-ff4ecca7e205?_g=h@e311fc0">
+            <button id="openDashboardBtn" type="button">Open</button>
+          </div>
+        </div>
+
+        <div class="button-row">
+          <button id="generateBtn" class="primary">Generate sheet</button>
+        </div>
+
+        <div id="message" class="message" aria-live="polite"></div>
+      </section>
+
+      <section class="sheet-wrap" aria-label="Generated report sheet">
+        <div id="sheetOutput"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var times = ["1600 (-1 day)", "2000 (-1 day)", "0", "0300", "0500", "0600", "0700", "0800", "0900", "1000", "1100", "1200"];
+      var rows = [
+        { key: "import", label: "Import Territory / Plan Pub", normal: "Healthy" },
+        { key: "cpu", label: "Kibana SQL CPU", normal: "Healthy" },
+        { key: "service", group: "O3 Optimizations", label: "Service", normal: "Healthy" },
+        { key: "volume", group: " ", label: "Volume", normal: "Normal" },
+        { key: "depth", label: "TIMM Queue Depth", normal: "Healthy" },
+        { key: "delay", label: "TIMM Queue Delay", normal: "Healthy" },
+        { key: "pandas", label: "PanDas--GetEDD", normal: "Healthy" },
+        { key: "activemq", label: "ActiveMQ GIO/Queue Dep", normal: "Healthy" },
+        { key: "raiseevent", label: "RaiseEvent - SAM", normal: "Healthy" },
+        { key: "odpu", label: "ODPU (Order Validation V1)", normal: "Healthy" }
+      ];
+
+      var state = {
+        imageData: "",
+        parsed: parseNotes(""),
+        defaultReportDate: ""
+      };
+
+      var input = document.getElementById("messyInput");
+      var reportDate = document.getElementById("reportDate");
+      var pasteBox = document.getElementById("pasteBox");
+      var dashboardLink = document.getElementById("dashboardLink");
+      var output = document.getElementById("sheetOutput");
+      var message = document.getElementById("message");
+      state.defaultReportDate = defaultDateTime();
+      reportDate.value = state.defaultReportDate;
+
+      function escapeHtml(value) {
+        return String(value || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function splitNotes(text) {
+        return String(text || "")
+          .replace(/\r/g, "\n")
+          .split(/\n+|(?<=[.!?])\s+|;\s+/)
+          .map(function (part) { return part.trim(); })
+          .filter(Boolean);
+      }
+
+      function findFirst(parts, patterns) {
+        for (var i = 0; i < parts.length; i += 1) {
+          var lower = parts[i].toLowerCase();
+          for (var j = 0; j < patterns.length; j += 1) {
+            if (patterns[j].test(lower)) return parts[i];
+          }
+        }
+        return "";
+      }
+
+      function findAll(parts, patterns) {
+        return parts.filter(function (part) {
+          var lower = part.toLowerCase();
+          return patterns.some(function (pattern) { return pattern.test(lower); });
+        });
+      }
+
+      function detectDate(text) {
+        var dateMatch = String(text || "").match(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}(?:\s+\d{1,2}:\d{2})?\b/);
+        if (dateMatch) return dateMatch[0];
+        return "";
+      }
+
+      function defaultDateTime() {
+        var now = new Date();
+        var month = now.getMonth() + 1;
+        var day = now.getDate();
+        var year = now.getFullYear();
+        var hours = String(now.getHours()).padStart(2, "0");
+        var minutes = String(now.getMinutes()).padStart(2, "0");
+        return month + "/" + day + "/" + year + " " + hours + ":" + minutes;
+      }
+
+      function todayDateOnly() {
+        var now = new Date();
+        return (now.getMonth() + 1) + "/" + now.getDate() + "/" + now.getFullYear();
+      }
+
+      function buildSubjectLine(dateText) {
+        return "Subject : ONC Status Report for Today " + todayDateOnly() ;
+      }
+
+      function normalizeEntryTime(value) {
+        return String(value || "").replace(/\b(\d{1,2})[.:](\d{2})\s*(AM|PM)\b/ig, function (_, hour, minute, suffix) {
+          return hour + ":" + minute + " " + suffix.toUpperCase();
+        });
+      }
+
+      function formatBuildingTimes(value) {
+        var text = normalizeEntryTime(value)
+          .replace(/\s+/g, " ")
+          .replace(/\bat\s+(\d{1,2}:\d{2}\s*(?:AM|PM)?)/ig, function (_, timeText) {
+            return "- " + timeText.trim();
+          })
+          .replace(/\s+-\s+/g, "- ")
+          .trim();
+
+        text = text.replace(/\b([A-Z0-9]{3,10})\s+at\s+([^,;]+)/g, function (_, building, timeText) {
+          return building + "- " + normalizeEntryTime(timeText).trim();
+        });
+
+        return text;
+      }
+
+      function compactCategory(parts, label, removePattern) {
+        if (!parts.length) return "";
+        var details = parts.map(function (part) {
+          return formatBuildingTimes(part
+            .replace(removePattern, "")
+            .replace(/^\s*(?:-|:|for)\s*/i, "")
+            .trim());
+        }).filter(Boolean);
+        return label + " " + details.join("; ");
+      }
+
+      function uniqueParts(parts) {
+        var seen = {};
+        return parts.filter(function (part) {
+          var key = part.toLowerCase();
+          if (seen[key]) return false;
+          seen[key] = true;
+          return true;
+        });
+      }
+
+      function buildOtherInfo(generalParts, tsrParts, unclassifiedParts) {
+        var tsrKeys = {};
+        tsrParts.forEach(function (part) {
+          tsrKeys[part.toLowerCase()] = true;
+        });
+        var cleanGeneral = generalParts.concat(unclassifiedParts).filter(function (part) {
+          return !tsrKeys[part.toLowerCase()];
+        }).map(formatBuildingTimes);
+        var pieces = [];
+        var tsrText = compactCategory(tsrParts, "TSR", /^\s*tsr\s*/i);
+        if (tsrText) pieces.push(tsrText);
+        return uniqueParts(pieces.concat(cleanGeneral).filter(Boolean)).join("; ");
+      }
+
+      function parseNotes(text) {
+        var parts = splitNotes(text);
+        var apgParts = findAll(parts, [/apg/, /apgs/]);
+        var dsrParts = findAll(parts, [/full\s*dsr/, /\bdsr\b/]);
+        var resetParts = findAll(parts, [/reset.*mismatch/, /reset.*mismatched/, /mismatch/, /mismatched/]);
+        var tsrParts = findAll(parts, [/\btsr\b/]);
+        var otherParts = findAll(parts, [/other/, /relevant/, /note/, /info/, /ran for/]);
+        var alertParts = findAll(parts, [/alert/, /fail/, /failed/, /down/, /red/, /issue/, /not healthy/, /unhealthy/, /error/]);
+        var odpuPart = findFirst(parts, [/odpu/, /order validation/, /replay/]);
+        var pickupPart = findFirst(parts, [/scheduled.*pickup/, /pickup.*replay/, /scheduled/]);
+        var kibanaPart = findFirst(parts, [/kibana/, /sql cpu/, /queue/, /activemq/, /pandas/, /raiseevent/, /optimization/]);
+        var onroadPart = findFirst(parts, [/orion/, /on[-\s]?road/, /server.*dashboard/, /dashboard image/]);
+        var used = {};
+        [odpuPart, pickupPart, kibanaPart, onroadPart].concat(apgParts, dsrParts, resetParts, tsrParts, otherParts, alertParts).forEach(function (part) {
+          if (part) used[part.toLowerCase()] = true;
+        });
+        var unclassifiedParts = parts.filter(function (part) {
+          return !used[part.toLowerCase()] && !detectDate(part);
+        });
+        return {
+          date: detectDate(text),
+          odpu: formatBuildingTimes(odpuPart),
+          dsr: compactCategory(dsrParts, "DSR", /^\s*(?:full\s*)?dsr\s*/i),
+          reset: compactCategory(resetParts, "Reset Mismatched", /^\s*reset\s*mismatch(?:ed)?\s*/i),
+          pickup: formatBuildingTimes(pickupPart),
+          apg: compactCategory(apgParts, "APG", /^\s*apgs?(?:\s*performed|\s*ran)?\s*/i),
+          kibana: formatBuildingTimes(kibanaPart),
+          onroad: formatBuildingTimes(onroadPart),
+          other: buildOtherInfo(uniqueParts(otherParts), uniqueParts(tsrParts), uniqueParts(unclassifiedParts)),
+          alerts: alertParts.map(formatBuildingTimes).join("; ")
+        };
+      }
+
+      function statusFor(rowKey, parsed) {
+        var alerts = (parsed.alerts || "").toLowerCase();
+        var text = [
+          parsed.kibana,
+          parsed.odpu,
+          parsed.reset,
+          parsed.pickup,
+          parsed.apg,
+          parsed.other
+        ].join(" ").toLowerCase();
+
+        if (!alerts) return "";
+        var rowWords = {
+          import: ["import", "territory", "plan"],
+          cpu: ["cpu", "sql", "kibana"],
+          service: ["service"],
+          volume: ["volume", "optimization", "o3"],
+          depth: ["depth"],
+          delay: ["delay"],
+          pandas: ["pandas", "getedd"],
+          activemq: ["activemq", "queue"],
+          raiseevent: ["raiseevent", "sam"],
+          odpu: ["odpu", "order validation"]
+        }[rowKey] || [];
+
+        var combined = alerts + " " + text;
+        var touchesRow = rowWords.some(function (word) { return combined.indexOf(word) !== -1; });
+        if (!touchesRow) return "";
+        if (/fail|failed|down|red|unhealthy|error/.test(alerts)) return "Issue";
+        if (/warn|delay|slow|mismatch/.test(alerts)) return "Check";
+        return "";
+      }
+
+      function renderSheet() {
+        var parsed = state.parsed;
+        var dateText = reportDate.value.trim() || parsed.date || defaultDateTime();
+        var subjectText = buildSubjectLine(dateText);
+        document.getElementById("subjectLine").textContent = subjectText;
+        var html = "";
+        html += '<table class="report-sheet" id="finalSheet">';
+        html += '<colgroup><col class="label"><col class="sub-label">';
+        times.forEach(function () { html += '<col class="time">'; });
+        html += "</colgroup>";
+        html += "<tbody>";
+        html += '<tr><td class="red" colspan="2">' + escapeHtml(dateText) + '</td><td class="red" colspan="' + times.length + '">ONC Health Report </td></tr>';
+        html += '<tr><td class="section">ODPU Replay</td><td class="blank"></td><td class="blank" colspan="' + times.length + '">' + escapeHtml(parsed.odpu) + "</td></tr>";
+        html += '<tr>';
+        html += '<td class="section" rowspan="2">DSR</td>';
+        html += '<td class="section">Full DSR</td>';
+        html += '<td colspan="' + times.length + '">' + escapeHtml(parsed.dsr) + '</td>';
+        html += '</tr>';
+
+        html += '<tr>';
+        html += '<td class="section">Reset Mismatch</td>';
+html += '<td colspan="' + times.length + '">' + escapeHtml(parsed.reset) + '</td>';
+html += '</tr>';
+        html += '<tr><td class="section">Scheduled Pickups Replayed</td><td class="blank"></td><td class="blank" colspan="' + times.length + '">' + escapeHtml(parsed.pickup) + "</td></tr>";
+        html += '<tr><td class="section">APGs performed</td><td class="blank"></td><td class="blank" colspan="' + times.length + '">' + escapeHtml(parsed.apg) + "</td></tr>";
+        html += '<tr><td class="section">Kibana</td><td class="blank"></td><td class="blank" colspan="' + times.length + '">' + escapeHtml(parsed.kibana) + "</td></tr>";
+        html += '<tr><td class="blank"></td><td class="blank"></td>';
+        times.forEach(function (time) { html += '<td class="head">' + escapeHtml(time) + "</td>"; });
+        html += "</tr>";
+
+        rows.forEach(function (row) {
+          var override = statusFor(row.key, parsed);
+          var value = override || row.normal;
+          var css = override === "Issue" ? "red-status" : override === "Check" ? "yellow" : "green";
+          html += '<tr><td class="section">' + escapeHtml(row.group || row.label) + '</td><td class="section">' + escapeHtml(row.group ? row.label : "") + "</td>";
+          times.forEach(function () {
+            html += '<td class="' + css + '">' + escapeHtml(value) + "</td>";
+          });
+          html += "</tr>";
+        });
+
+        html += '<tr><td class="section" colspan="' + (times.length + 2) + '">On Road Serverdashboard (refer below image)</td></tr>';
+        html += '<tr><td class="image-cell" colspan="' + (times.length + 2) + '">';
+        if (state.imageData) {
+          html += '<img src="' + state.imageData + '" alt="On road server dashboard image">';
+        } else {
+          html += '<span class="subtle">Pasted dashboard image will appear here.</span>';
+        }
+        html += "</td></tr>";
+        html += '<tr><td class="section" colspan="' + (times.length + 2) + '">Other relevant information - ' + escapeHtml(parsed.other) + "</td></tr>";
+        html += '<tr><td class="section">Alert Details</td><td colspan="' + (times.length + 1) + '">' + escapeHtml(parsed.alerts) + "</td></tr>";
+        html += "</tbody></table>";
+        output.innerHTML = html;
+      }
+
+      function generate() {
+        state.parsed = parseNotes(input.value);
+        if (state.parsed.date && (!reportDate.value.trim() || reportDate.value.trim() === state.defaultReportDate)) {
+          reportDate.value = state.parsed.date;
+        }
+        renderSheet();
+        message.textContent = "Sheet generated.";
+      }
+
+      function imageFileToDataUrl(file) {
+        if (!file || !file.type || file.type.indexOf("image/") !== 0) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          state.imageData = reader.result;
+          pasteBox.textContent = "Image added. It will be placed in the on-road server dashboard section.";
+          renderSheet();
+        };
+        reader.readAsDataURL(file);
+      }
+
+      function copySheet() {
+        var sheet = document.getElementById("finalSheet");
+        if (!sheet) return;
+        var html = cloneWithInlineStyles(sheet).outerHTML;
+        var text = Array.from(sheet.rows).map(function (row) {
+          return Array.from(row.cells).map(function (cell) {
+            return cell.innerText.replace(/\s+/g, " ").trim();
+          }).join("\t");
+        }).join("\n");
+
+        if (navigator.clipboard && window.ClipboardItem) {
+          var item = new ClipboardItem({
+            "text/html": new Blob([html], { type: "text/html" }),
+            "text/plain": new Blob([text], { type: "text/plain" })
+          });
+          navigator.clipboard.write([item]).then(function () {
+            message.textContent = "Final sheet copied.";
+          }).catch(function () {
+            fallbackCopyRich(sheet, text);
+          });
+        } else {
+          fallbackCopyRich(sheet, text);
+        }
+      }
+
+      function cloneWithInlineStyles(source) {
+        var clone = source.cloneNode(true);
+        var sourceNodes = [source].concat(Array.from(source.querySelectorAll("*")));
+        var cloneNodes = [clone].concat(Array.from(clone.querySelectorAll("*")));
+        var properties = [
+          "background-color",
+          "color",
+          "border-top",
+          "border-right",
+          "border-bottom",
+          "border-left",
+          "font-family",
+          "font-size",
+          "font-weight",
+          "text-align",
+          "vertical-align",
+          "padding",
+          "height",
+          "width"
+        ];
+        sourceNodes.forEach(function (node, index) {
+          var computed = window.getComputedStyle(node);
+          properties.forEach(function (property) {
+            cloneNodes[index].style.setProperty(property, computed.getPropertyValue(property));
+          });
+        });
+        clone.style.borderCollapse = "collapse";
+        clone.style.tableLayout = "fixed";
+        return clone;
+      }
+
+      function fallbackCopyRich(sheet, text) {
+        var selection = window.getSelection();
+        var range = document.createRange();
+        range.selectNode(sheet);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        var copied = false;
+        try {
+          copied = document.execCommand("copy");
+        } catch (error) {
+          copied = false;
+        }
+        selection.removeAllRanges();
+        if (copied) {
+          message.textContent = "Final sheet copied.";
+          return;
+        }
+        fallbackCopy(text);
+      }
+
+      function fallbackCopy(text) {
+        var helper = document.createElement("textarea");
+        helper.value = text;
+        helper.style.position = "fixed";
+        helper.style.left = "-9999px";
+        document.body.appendChild(helper);
+        helper.select();
+        document.execCommand("copy");
+        document.body.removeChild(helper);
+        message.textContent = "Final sheet copied as text.";
+      }
+
+      document.getElementById("generateBtn").addEventListener("click", generate);
+      document.getElementById("copyBtn").addEventListener("click", copySheet);
+      document.getElementById("openDashboardBtn").addEventListener("click", function () {
+        var linkText = dashboardLink.value.trim();
+        if (!linkText) {
+          message.textContent = "Paste a dashboard link first.";
+          return;
+        }
+        if (!/^https?:\/\//i.test(linkText)) {
+          linkText = "https://" + linkText;
+        }
+        window.open(linkText, "_blank", "noopener,noreferrer");
+      });
+      document.getElementById("clearBtn").addEventListener("click", function () {
+        input.value = "";
+          state.defaultReportDate = defaultDateTime();
+          reportDate.value = state.defaultReportDate;
+          state.imageData = "";
+          state.parsed = parseNotes("");
+        dashboardLink.value = "";
+        pasteBox.textContent = "Copy the dashboard image, then paste it anywhere on this page with Ctrl+V.";
+        renderSheet();
+        message.textContent = "Cleared.";
+      });
+      document.addEventListener("paste", function (event) {
+        var items = event.clipboardData && event.clipboardData.items;
+        if (!items) return;
+        for (var i = 0; i < items.length; i += 1) {
+          if (items[i].type.indexOf("image/") === 0) {
+            imageFileToDataUrl(items[i].getAsFile());
+            event.preventDefault();
+            return;
+          }
+        }
+      });
+      input.addEventListener("input", function () {
+        state.parsed = parseNotes(input.value);
+        renderSheet();
+      });
+      reportDate.addEventListener("input", renderSheet);
+
+      renderSheet();
+    })();
+  </script>
+</div>
+</body>
+</html>
